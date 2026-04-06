@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Splash / branding colors (light) -->
+    <color name="splash_start">#FFF0F0FF</color>
+    <color name="splash_end">#FFFFF0F4</color>
+    <color name="splash_icon_background">#FFE6E6FA</color>
+</resources>
