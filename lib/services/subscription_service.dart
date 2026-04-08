@@ -1,43 +1,46 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
-import 'package:in_app_purchase/in_app_purchase.dart';
+import 'package:flutter/services.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 
 import 'package:did_i_feed_my_pet/services/storage_service.dart';
 
-/// Manages Premium entitlement using the native stores via `in_app_purchase`.
+/// Manages Premium entitlement using RevenueCat.
 ///
-/// This is intentionally backend-free: we treat any active purchase of a known
-/// product id as Premium on-device.
+/// Backend-free: Premium is treated as active when the configured RevenueCat
+/// entitlement is active on-device.
 class SubscriptionService extends ChangeNotifier {
-  // Product IDs (configure in Play Console). You can override at build time.
-  static const String _monthlyId = String.fromEnvironment('PREMIUM_MONTHLY_PRODUCT_ID', defaultValue: 'premium_monthly');
-  static const String _yearlyId = String.fromEnvironment('PREMIUM_YEARLY_PRODUCT_ID', defaultValue: 'premium_yearly');
-  static const String _lifetimeId = String.fromEnvironment('PREMIUM_LIFETIME_PRODUCT_ID', defaultValue: 'premium_lifetime');
+  static const String _androidPublicSdkKey = String.fromEnvironment(
+    'REVENUECAT_ANDROID_PUBLIC_SDK_KEY',
+    // Provided by user (override via --dart-define in real builds).
+    defaultValue: 'goog_MnMqRWhQVZzxaHvWdOecUCHgclX',
+  );
+
+  static const String _entitlementId = String.fromEnvironment(
+    'REVENUECAT_ENTITLEMENT_ID',
+    defaultValue: 'premium',
+  );
 
   final StorageService storageService;
-  final InAppPurchase _iap = InAppPurchase.instance;
 
   bool _isInitialized = false;
   bool _isAvailable = false;
   String? _statusMessage;
-  List<ProductDetails> _products = const [];
+  List<Package> _packages = const [];
 
-  StreamSubscription<List<PurchaseDetails>>? _purchaseSub;
+  bool _didRegisterCustomerInfoListener = false;
 
   SubscriptionService(this.storageService);
 
   bool get isInitialized => _isInitialized;
   bool get isAvailable => _isAvailable;
   String? get statusMessage => _statusMessage;
-  List<ProductDetails> get products => _products;
 
-  ProductDetails? get monthlyProduct => _products.firstWhereOrNull((p) => p.id == _monthlyId);
-  ProductDetails? get yearlyProduct => _products.firstWhereOrNull((p) => p.id == _yearlyId);
-  ProductDetails? get lifetimeProduct => _products.firstWhereOrNull((p) => p.id == _lifetimeId);
-  bool get hasProducts => monthlyProduct != null || yearlyProduct != null || lifetimeProduct != null;
+  List<Package> get packages => _packages;
+  bool get hasPackages => _packages.isNotEmpty;
 
-  Set<String> get _knownProductIds => {_monthlyId, _yearlyId, _lifetimeId}.where((e) => e.trim().isNotEmpty).toSet();
+  Package? get monthlyPackage => _packages.firstWhereOrNull((p) => p.packageType == PackageType.monthly);
+  Package? get yearlyPackage => _packages.firstWhereOrNull((p) => p.packageType == PackageType.annual);
+  Package? get lifetimePackage => _packages.firstWhereOrNull((p) => p.packageType == PackageType.lifetime);
 
   Future<void> init() async {
     if (_isInitialized) return;
@@ -51,26 +54,42 @@ class SubscriptionService extends ChangeNotifier {
         return;
       }
 
-      _isAvailable = await _iap.isAvailable();
-      if (!_isAvailable) {
-        _statusMessage = 'In-app purchases are not available on this device.';
+      if (defaultTargetPlatform != TargetPlatform.android) {
+        _statusMessage = 'Subscriptions are only configured for Android right now.';
         _isInitialized = true;
+        _isAvailable = false;
         notifyListeners();
         return;
       }
 
-      _purchaseSub = _iap.purchaseStream.listen(
-        _handlePurchaseUpdates,
-        onError: (e) => debugPrint('IAP purchaseStream error: $e'),
-      );
+      if (_androidPublicSdkKey.trim().isEmpty) {
+        _statusMessage = 'RevenueCat Android public SDK key is missing.';
+        _isInitialized = true;
+        _isAvailable = false;
+        notifyListeners();
+        return;
+      }
 
-      await _queryProducts();
+      if (kDebugMode) {
+        await Purchases.setLogLevel(LogLevel.debug);
+      }
+
+      await Purchases.configure(PurchasesConfiguration(_androidPublicSdkKey));
+      _isAvailable = true;
+
+      // Keep Premium in sync when purchases change.
+      if (!_didRegisterCustomerInfoListener) {
+        Purchases.addCustomerInfoUpdateListener((info) => _handleCustomerInfo(info));
+        _didRegisterCustomerInfoListener = true;
+      }
+
+      await _loadOfferings();
       await refreshPurchases();
 
       _isInitialized = true;
       notifyListeners();
     } catch (e) {
-      debugPrint('Failed to initialize IAP: $e');
+      debugPrint('Failed to initialize RevenueCat: $e');
       _statusMessage = 'Failed to initialize subscriptions: $e';
       _isInitialized = true;
       _isAvailable = false;
@@ -78,54 +97,50 @@ class SubscriptionService extends ChangeNotifier {
     }
   }
 
-  Future<void> _queryProducts() async {
-    final ids = _knownProductIds;
-    if (ids.isEmpty) {
-      _statusMessage = 'No product IDs configured.';
-      _products = const [];
-      return;
-    }
-
+  Future<void> _loadOfferings() async {
     try {
-      final response = await _iap.queryProductDetails(ids);
-      _products = response.productDetails.toList()
-        ..sort((a, b) {
-          final order = <String, int>{_monthlyId: 0, _yearlyId: 1, _lifetimeId: 2};
-          return (order[a.id] ?? 99).compareTo(order[b.id] ?? 99);
-        });
+      final offerings = await Purchases.getOfferings();
+      final current = offerings.current;
 
-      if (response.notFoundIDs.isNotEmpty) {
-        _statusMessage = 'Some products were not found: ${response.notFoundIDs.join(', ')}';
-        debugPrint(_statusMessage);
-      } else {
-        _statusMessage = null;
+      if (current == null) {
+        _packages = const [];
+        _statusMessage = 'No active RevenueCat offering found.';
+        return;
       }
+
+      final packages = current.availablePackages.toList();
+      packages.sort((a, b) => _packageOrder(a.packageType).compareTo(_packageOrder(b.packageType)));
+      _packages = packages;
+      _statusMessage = null;
     } catch (e) {
-      debugPrint('queryProductDetails failed: $e');
+      debugPrint('RevenueCat getOfferings failed: $e');
+      _packages = const [];
       _statusMessage = 'Failed to load subscription options.';
-      _products = const [];
     }
   }
 
   Future<void> refreshPurchases() async {
     if (kIsWeb || !_isAvailable) return;
     try {
-      // Triggers the store to resend purchase updates; also useful on first boot.
-      await _iap.restorePurchases();
+      final info = await Purchases.getCustomerInfo();
+      await _handleCustomerInfo(info);
     } catch (e) {
-      debugPrint('restorePurchases (refresh) failed: $e');
+      debugPrint('RevenueCat getCustomerInfo failed: $e');
     }
   }
 
-  Future<bool> purchaseProduct(ProductDetails product) async {
+  Future<bool> purchasePackage(Package package) async {
     if (kIsWeb || !_isAvailable) return false;
 
     try {
-      final param = PurchaseParam(productDetails: product);
-      // Subscriptions and non-consumables both use buyNonConsumable in the plugin.
-      return await _iap.buyNonConsumable(purchaseParam: param);
+      final result = await Purchases.purchasePackage(package);
+      await _handleCustomerInfo(result.customerInfo);
+      return true;
+    } on PlatformException catch (e) {
+      debugPrint('RevenueCat purchase PlatformException: ${e.code} ${e.message}');
+      rethrow;
     } catch (e) {
-      debugPrint('Purchase start failed: $e');
+      debugPrint('RevenueCat purchase failed: $e');
       rethrow;
     }
   }
@@ -133,43 +148,41 @@ class SubscriptionService extends ChangeNotifier {
   Future<bool> restorePurchases() async {
     if (kIsWeb || !_isAvailable) return storageService.isPremium;
     try {
-      await _iap.restorePurchases();
-      // Premium state will be updated via the purchase stream.
+      final info = await Purchases.restorePurchases();
+      await _handleCustomerInfo(info);
       return storageService.isPremium;
     } catch (e) {
-      debugPrint('Restore purchases failed: $e');
+      debugPrint('RevenueCat restorePurchases failed: $e');
       return false;
     }
   }
 
-  Future<void> _handlePurchaseUpdates(List<PurchaseDetails> purchases) async {
-    bool shouldBePremium = storageService.isPremium;
-
-    for (final purchase in purchases) {
-      if (!_knownProductIds.contains(purchase.productID)) continue;
-
-      if (purchase.status == PurchaseStatus.purchased || purchase.status == PurchaseStatus.restored) {
-        shouldBePremium = true;
-      }
-
-      if (purchase.pendingCompletePurchase) {
-        try {
-          await _iap.completePurchase(purchase);
-        } catch (e) {
-          debugPrint('completePurchase failed: $e');
-        }
-      }
-    }
+  Future<void> _handleCustomerInfo(CustomerInfo info) async {
+    final entitlement = info.entitlements.active[_entitlementId];
+    final shouldBePremium = entitlement != null;
 
     if (shouldBePremium != storageService.isPremium) {
       await storageService.setPremium(shouldBePremium);
-      notifyListeners();
+    }
+
+    notifyListeners();
+  }
+
+  int _packageOrder(PackageType type) {
+    switch (type) {
+      case PackageType.monthly:
+        return 0;
+      case PackageType.annual:
+        return 1;
+      case PackageType.lifetime:
+        return 2;
+      default:
+        return 99;
     }
   }
 
   @override
   void dispose() {
-    _purchaseSub?.cancel();
     super.dispose();
   }
 }

@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
-import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:provider/provider.dart';
-import '../theme.dart';
-import '../services/storage_service.dart';
-import '../services/subscription_service.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
+
+import 'package:did_i_feed_my_pet/theme.dart';
+import 'package:did_i_feed_my_pet/services/storage_service.dart';
+import 'package:did_i_feed_my_pet/services/subscription_service.dart';
 
 class PaywallScreen extends StatefulWidget {
   const PaywallScreen({super.key});
@@ -41,20 +42,20 @@ class _PaywallScreenState extends State<PaywallScreen> {
       );
     }
 
-    if (subscriptionService.hasProducts) return const SizedBox.shrink();
+    if (subscriptionService.hasPackages) return const SizedBox.shrink();
 
     String title;
     String body;
 
     if (!subscriptionService.isAvailable) {
       title = 'Billing unavailable';
-      body = subscriptionService.statusMessage ?? 'In-app purchases are not available on this device.';
+      body = subscriptionService.statusMessage ?? 'Purchases are not available on this device.';
     } else if (subscriptionService.statusMessage != null) {
       title = 'Subscription options unavailable';
       body = subscriptionService.statusMessage!;
     } else {
       title = 'No subscription packages available';
-      body = 'Check your Google Play Console products and ensure they are active and published.';
+      body = 'Check your RevenueCat Offering and ensure packages are attached and active.';
     }
 
     return Container(
@@ -95,20 +96,20 @@ class _PaywallScreenState extends State<PaywallScreen> {
     );
   }
 
-  ProductDetails? get _selectedProduct {
+  Package? get _selectedPackage {
     final subscriptionService = context.read<SubscriptionService>();
-    if (_selectedIndex == 0) return subscriptionService.monthlyProduct;
-    if (_selectedIndex == 1) return subscriptionService.yearlyProduct;
-    return subscriptionService.lifetimeProduct;
+    if (_selectedIndex == 0) return subscriptionService.monthlyPackage;
+    if (_selectedIndex == 1) return subscriptionService.yearlyPackage;
+    return subscriptionService.lifetimePackage;
   }
 
   void _purchase() async {
     final subscriptionService = context.read<SubscriptionService>();
-    final product = _selectedProduct;
+    final package = _selectedPackage;
     
-    if (product == null) {
+    if (package == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("No subscription products available")),
+        const SnackBar(content: Text("No subscription packages available")),
       );
       return;
     }
@@ -116,17 +117,11 @@ class _PaywallScreenState extends State<PaywallScreen> {
     setState(() => _isLoading = true);
     
     try {
-      final started = await subscriptionService.purchaseProduct(product);
+      await subscriptionService.purchasePackage(package);
       
       if (!mounted) return;
       
       setState(() => _isLoading = false);
-      
-      if (started) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Complete the purchase in Google Play…")),
-        );
-      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
@@ -140,9 +135,9 @@ class _PaywallScreenState extends State<PaywallScreen> {
   Widget build(BuildContext context) {
     final subscriptionService = context.watch<SubscriptionService>();
     final storage = context.watch<StorageService>();
-    final monthlyProduct = subscriptionService.monthlyProduct;
-    final yearlyProduct = subscriptionService.yearlyProduct;
-    final lifetimeProduct = subscriptionService.lifetimeProduct;
+    final monthlyPackage = subscriptionService.monthlyPackage;
+    final yearlyPackage = subscriptionService.yearlyPackage;
+    final lifetimePackage = subscriptionService.lifetimePackage;
 
     if (storage.isPremium) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -229,7 +224,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
               const SizedBox(height: AppSpacing.xl),
 
               _buildAvailabilityBanner(context, subscriptionService),
-      if (!subscriptionService.hasProducts) const SizedBox(height: AppSpacing.xl),
+              if (!subscriptionService.hasPackages) const SizedBox(height: AppSpacing.xl),
 
               // Features
               Container(
@@ -265,31 +260,31 @@ class _PaywallScreenState extends State<PaywallScreen> {
               ),
               const SizedBox(height: AppSpacing.sm),
 
-              if (monthlyProduct != null)
+              if (monthlyPackage != null)
                 _buildPriceOption(
                   context: context,
                   period: "Monthly",
-                  price: monthlyProduct.price,
+                  price: monthlyPackage.storeProduct.priceString,
                   description: "Billed every month",
                   selected: _selectedIndex == 0,
                   isBestValue: false,
                   onTap: () => setState(() => _selectedIndex = 0),
                 ),
-              if (yearlyProduct != null)
+              if (yearlyPackage != null)
                 _buildPriceOption(
                   context: context,
                   period: "Yearly",
-                  price: yearlyProduct.price,
+                  price: yearlyPackage.storeProduct.priceString,
                   description: "Best value — Save 27%",
                   selected: _selectedIndex == 1,
                   isBestValue: true,
                   onTap: () => setState(() => _selectedIndex = 1),
                 ),
-              if (lifetimeProduct != null)
+              if (lifetimePackage != null)
                 _buildPriceOption(
                   context: context,
                   period: "Lifetime",
-                  price: lifetimeProduct.price,
+                  price: lifetimePackage.storeProduct.priceString,
                   description: "One-time payment, forever",
                   selected: _selectedIndex == 2,
                   isBestValue: false,
@@ -300,7 +295,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
               const SizedBox(height: AppSpacing.lg),
               
               ElevatedButton(
-                onPressed: (_isLoading || !subscriptionService.hasProducts) ? null : _purchase,
+                onPressed: (_isLoading || !subscriptionService.hasPackages) ? null : _purchase,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFFE6E6FA), // primary
                   foregroundColor: const Color(0xFF2D2D4A), // on_primary
@@ -318,7 +313,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
                         const Icon(Icons.favorite_rounded, size: 20),
                         const SizedBox(width: 8),
                         Text(
-                          subscriptionService.hasProducts ? "Subscribe Now" : "Subscriptions unavailable",
+                          subscriptionService.hasPackages ? "Subscribe Now" : "Subscriptions unavailable",
                           style: context.textStyles.labelLarge?.copyWith(
                             fontWeight: FontWeight.bold,
                             fontSize: 16,
